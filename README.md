@@ -94,6 +94,28 @@ Skip the helper if the game already starts. Neither setup nor the manual ZIP ins
 
 Close the game. Run setup and choose **Uninstall** for a managed installation. For a manual install, remove `FrameWarp.addon64`. Remove the optional helper separately if you added it. Keep shared DLLs that other mods use. Settings remain available for reinstalling.
 
+## Indiana Jones native Vulkan build
+
+The Windows x64 Vulkan target uses the existing DLSS pipeline in Indiana Jones and the Great Circle. A worker on the same GPU evaluates NVIDIA Latewarp on shared Vulkan images, then the game submits the resulting image on its original present queue.
+
+Build from a PowerShell with Git, CMake, MSVC Build Tools and Vulkan SDK 1.4.309 or later installed.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/fetch-vulkan-deps.ps1
+cmake -S src/vulkan -B build/vulkan -A x64
+cmake --build build/vulkan --config Release
+```
+
+Pass the game's folder, a ReShade 6.8.0 Vulkan DLL with full add-on support and the NVIDIA driver NGX core to the launcher. It uses the signed `nvngx_latewarp.dll` in the game directory by default and stages its runtime files in the build directory. The Vulkan layers are enabled for the launched process.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/launch-indiana-jones-vulkan.ps1 -GameDirectory 'D:\Games\Indiana Jones and the Great Circle' -ReShade64 'C:\path\to\ReShade64.dll' -NgxCore 'C:\path\to\_nvngx.dll'
+```
+
+F10 toggles Frame Warp. The Vulkan target currently handles first-person mouse turns and an 8-bit BGRA swapchain with the scene and UI textures supplied by DLSS Frame Generation. When those inputs are unavailable or the GPU worker is busy, the game presents its original frame. Frame Warp pauses while the ReShade menu is open. HUD transparency and overlays already drawn into the swapchain can show artifacts during a turn. Include MinHook's BSD license and notices when redistributing a built add-on.
+
+Open ReShade with **Shift+F2** (or your configured ReShade shortcut) and expand **Add-ons → Vulkan Frame Warp** to toggle Frame Warp and check how many warped and generated frames Vulkan accepted for presentation. The panel also shows the game's Reflex mode when observed through the Vulkan driver. It leaves that setting under the game's control.
+
 ## Help and development
 
 [Discord](https://discord.gg/zd5C6dv3y) · [Report an issue](https://github.com/chasmlol/reflex2-framewarp-reshade/issues) · [Advanced settings and building from source](docs/advanced.md) · [Installer development](installer/README.md)

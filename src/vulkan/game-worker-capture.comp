@@ -1,0 +1,45 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) uniform sampler2D scene;
+layout(set = 0, binding = 1) uniform sampler2D ui;
+layout(set = 0, binding = 2) uniform sampler2D depth;
+layout(set = 0, binding = 3, rgba8) writeonly uniform image2D sharedScene;
+layout(set = 0, binding = 4, rgba8) writeonly uniform image2D sharedUi;
+layout(set = 0, binding = 5, r32f) writeonly uniform image2D sharedDepth;
+layout(set = 0, binding = 6) uniform sampler2D presented;
+layout(push_constant) uniform CaptureParameters {
+    uint hasUi;
+    uint reconstruct;
+} params;
+
+vec3 linearColor(vec3 encoded) {
+    return mix(pow((encoded + 0.055) / 1.055, vec3(2.4)), encoded / 12.92, lessThanEqual(encoded, vec3(0.04045)));
+}
+
+vec3 encodedColor(vec3 rgb) {
+    return mix(1.055 * pow(rgb, vec3(1.0 / 2.4)) - 0.055, rgb * 12.92, lessThanEqual(rgb, vec3(0.0031308)));
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (all(lessThan(pixel, imageSize(sharedScene)))) {
+        vec4 hud = vec4(0);
+        vec4 background = texelFetch(presented, pixel, 0);
+        if (params.hasUi != 0) {
+            hud = texelFetch(ui, pixel, 0);
+            vec4 rendered = texelFetch(scene, pixel, 0);
+            if (params.reconstruct == 0) {
+                background = rendered;
+            } else if (hud.a > 0.0) {
+                vec3 recovered = clamp((linearColor(background.rgb) - linearColor(hud.rgb) * hud.a)
+                    / max(1.0 - hud.a, 1.0 / 255.0), vec3(0), vec3(1));
+                background.rgb = mix(encodedColor(recovered), rendered.rgb, smoothstep(0.75, 0.95, hud.a));
+            }
+        }
+        imageStore(sharedScene, pixel, background);
+        imageStore(sharedUi, pixel, hud);
+    }
+    if (all(lessThan(pixel, imageSize(sharedDepth)))) {
+        imageStore(sharedDepth, pixel, texelFetch(depth, pixel, 0));
+    }
+}
