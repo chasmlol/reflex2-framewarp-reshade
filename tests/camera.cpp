@@ -206,6 +206,46 @@ int main(int argc, char **argv)
 		else assert(fabs(h.pos[0]-sin(expected)*(mode==Foot?3:5))<.000005);
 		printf("PASS %s actual render callback share %.2f yaw %.6f eye X %.6f\n",names[mode],g_ahead_share.load(),h.lead[0],h.pos[0]);
 	}
+	// The look code says how far the mouse turned the view. Behind a car the camera turns 0.6 of that.
+	set_ahead(.7f);
+	g_look_hooked=true;
+	for(auto mode:{First,Foot,Drive,First})
+	{
+		for(int pass=0;pass<2;pass++)
+		{
+			if(mode==Foot)read_matrix(obj,matrix);
+			if(mode==Drive)read_vehicle(obj,args);
+			if(mode==Foot)read_pose<Foot>(obj+0x120,cam);
+			if(mode==Drive)read_pose<Drive>(obj+0x120,cam);
+			if(mode==First)read_pose<First>(obj+0x120,cam);
+			{
+				std::lock_guard<std::mutex> hold(g_looked_lock);
+				g_looked.calls=1;
+				g_looked.turns=true;
+				for(int i=0;i<2;i++)
+				{
+					g_looked.rate_known[i]=true;
+					g_looked.rate[i]=.001;
+					g_stick_pending[i]=.01;
+					g_stick_speed[i]=0;
+				}
+			}
+			g_able_us=now_us();
+			g_arrived[1].us=now_us()+100;
+			g_arrived[0].us=g_arrived[1].us-5000;
+			on_set_frame_camera(frame,cam);
+		}
+		const double gain=mode==Drive?.6:1.0;
+		const auto &h=g_handed[(g_handed_count-1)%16];
+		assert(fabs(g_axis[0].per_count-.001*gain)<1e-9 && fabs(g_axis[1].per_count-.001*gain)<1e-9);
+		assert(fabs(h.lead[0]-.001*gain*(10+40*.7))<1e-7);
+		const auto &now_at=g_stick[(g_stick_count+31)%32],&then_at=g_stick[(g_stick_count+30)%32];
+		assert(fabs(now_at.sum[0]-then_at.sum[0]-.01*gain)<1e-9);
+	}
+	g_look_hooked=false;
+	g_looked={};
+	for(auto &axis:g_axis) { axis.known=true; axis.per_count=.001; axis.trust=TRUST_MOST; }
+	puts("PASS mouse and stick turn the driving camera by 0.6 of the look code's turn, the others by all of it");
 	set_ahead(0.f);
 	for(int i=0;i<3;i++)
 	{
