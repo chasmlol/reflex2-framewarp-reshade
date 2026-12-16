@@ -1970,6 +1970,13 @@ struct Looked
 	double camera_sum[2] = {}, off[2][4] = {};
 };
 static Looked g_looked;
+// How much of the turn the look code writes the camera makes. On foot it is all of it. The camera behind a car makes
+// 0.6 of it, sideways and up and down. (Over 110 stretches of five seconds of driving the camera's own turn was off
+// from the look code's by 0.667 of itself, which is 1 / 0.6 - 1. Without this each frame was drawn ahead, and warped,
+// two thirds too far for the mouse.)
+static constexpr double DRIVE_GAIN = 0.6;
+// The last camera that was told apart, for a hand-over in between two. (Under g_looked_lock.)
+static views::Mode g_gain_mode = views::First;
 // (Taken last, after g_lock where both are held.)
 static std::mutex g_looked_lock;
 
@@ -2216,13 +2223,16 @@ static void *on_set_frame_camera(void *frame, void *camera)
 		std::lock_guard<std::mutex> hold(g_looked_lock);
 		Looked &l = g_looked;
 		l.handed++;
+		if (profile.mode != views::Hold)
+			g_gain_mode = profile.mode;
+		const double gain = g_gain_mode == views::Drive ? DRIVE_GAIN : 1.0;
 		(l.calls == 0 ? l.none : l.calls == 1 ? l.once : l.more)++;
 		// The stick's turn that is in this camera, and the speed it was turned at (only with one run of the look
 		// code before the hand-over, as for the mouse).
 		for (int i = 0; i < 2; i++)
 		{
-			stick_did[i] = l.calls == 1 ? g_stick_pending[i] : 0.0;
-			stick_speed[i] = l.calls == 1 ? g_stick_speed[i] : 0.0;
+			stick_did[i] = l.calls == 1 ? g_stick_pending[i] * gain : 0.0;
+			stick_speed[i] = l.calls == 1 ? g_stick_speed[i] * gain : 0.0;
 			g_stick_pending[i] = 0;
 		}
 		const double did[2] = {wrapped(heading - last_heading), pitch - last_pitch}, radians = 0.017453292519943295;
@@ -2237,10 +2247,10 @@ static void *on_set_frame_camera(void *frame, void *camera)
 				for (int i = 0; i < 2; i++)
 				{
 					l.camera_sum[i] += std::fabs(did[i]);
-					l.off[i][0] += std::fabs(did[i] - radians * l.turn[i]);
-					l.off[i][1] += std::fabs(did[i] + radians * l.turn[i]);
-					l.off[i][2] += std::fabs(did[i] - radians * l.turn_before[i]);
-					l.off[i][3] += std::fabs(did[i] + radians * l.turn_before[i]);
+					l.off[i][0] += std::fabs(did[i] - radians * l.turn[i] * gain);
+					l.off[i][1] += std::fabs(did[i] + radians * l.turn[i] * gain);
+					l.off[i][2] += std::fabs(did[i] - radians * l.turn_before[i] * gain);
+					l.off[i][3] += std::fabs(did[i] + radians * l.turn_before[i] * gain);
 				}
 			}
 		}
@@ -2251,7 +2261,7 @@ static void *on_set_frame_camera(void *frame, void *camera)
 		{
 			const bool zooms = l.rate_known[i] && l.zoom_at[i] > 1 && l.zoom > 1 && l.calls != 0;
 			g_axis[i].known = l.rate_known[i];
-			g_axis[i].per_count = l.rate_known[i] ? l.rate[i] * (zooms ? l.zoom_at[i] / l.zoom : 1.0) : 0.0;
+			g_axis[i].per_count = l.rate_known[i] ? l.rate[i] * gain * (zooms ? l.zoom_at[i] / l.zoom : 1.0) : 0.0;
 			g_axis[i].trust = l.calls == 1 && l.turns && l.rate_known[i] ? TRUST_MOST : 0;
 		}
 		l.turning += l.calls == 1 && l.turns ? 1 : 0;
