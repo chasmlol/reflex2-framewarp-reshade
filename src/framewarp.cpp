@@ -77,6 +77,7 @@
 #include <tlhelp32.h>
 #include <xinput.h>
 #include <wrl/client.h>
+#include <DirectXPackedVector.h>
 
 #include <algorithm>
 #include <atomic>
@@ -191,7 +192,7 @@ namespace sl
 	};
 
 	const uint32_t FEATURE_DLSS = 0, FEATURE_DLSS_RR = 1001;
-	const uint32_t BUFFER_DEPTH = 0, BUFFER_HUDLESS = 2, BUFFER_UI = 23;
+	const uint32_t BUFFER_DEPTH = 0, BUFFER_MOTION = 1, BUFFER_HUDLESS = 2, BUFFER_OUTPUT = 4, BUFFER_UI = 23;
 	const uint32_t VALID_UNTIL_PRESENT = 1;
 	const uint32_t FEATURE_DLSS_G = 1000, FEATURE_REFLEX = 3;
 	const uint32_t MARKER_SIMULATION_START = 0, MARKER_PRESENT_START = 4;
@@ -826,6 +827,7 @@ static Placed g_placed;
 static std::atomic<int> g_place_score{0};
 static const int PLACE_ON = 30, PLACE_MOST = 60;
 #include "camera_profiles.h"
+#include "markers.h"
 
 struct Frame
 {
@@ -848,6 +850,12 @@ struct Frame
 	// Which of our copies holds its depth, and the part of it that counts.
 	int depth = -1;
 	uint32_t depth_size[2] = {};
+	// Which of our copies holds its motion vectors (-1: none that can be used), what turns one into a share of the
+	// picture, and how a point of its picture goes to the frame before's (Streamline's: a row of four times it).
+	int motion = -1;
+	bool has_motion = false;
+	float motion_scale[2] = {};
+	float clip_to_before[16] = {};
 	// How far ahead of the game's own camera the frame was drawn (heading and pitch, radians; see "Drawing ahead").
 	double lead[2] = {};
 	bool has_lead = false;
@@ -856,6 +864,8 @@ struct Frame
 	// Which of the cameras handed over it was drawn with (counted from 1; 0: not known), and where that one stands.
 	uint64_t handed = 0;
 	double handed_pos[3] = {};
+	// The markers in its HUD that belong to a place in the world (see markers.h).
+	std::shared_ptr<const markers::Marks> marks;
 };
 
 // Everything below is under this lock: the game's threads write, the thread
@@ -1028,7 +1038,7 @@ struct DepthTag
 	uint32_t state = 0;
 	uint32_t size[2] = {};
 };
-static DepthTag g_depth_tag;
+static DepthTag g_depth_tag, g_motion_tag;
 
 static ID3D12Device *g_device = nullptr;
 // The device as the game has it: ReShade's wrapper of the one above (and
@@ -1037,8 +1047,8 @@ static ID3D12Device *g_device = nullptr;
 // heaps made through the game's device, so the list it records on must be
 // made through that device too.
 static ComPtr<ID3D12Device> g_game_device;
-static ComPtr<ID3D12Resource> g_depth[3];
-static uint64_t g_depth_like[3] = {};
+static ComPtr<ID3D12Resource> g_depth[3], g_motion[3];
+static uint64_t g_depth_like[3] = {}, g_motion_like[3] = {};
 // Textures no longer used, each kept until lists that may name it have run.
 static std::vector<std::pair<uint64_t, ComPtr<ID3D12Resource>>> g_retired;
 static std::atomic<uint64_t> g_presents{0};
@@ -1092,9 +1102,46 @@ static void load_movement()
 static int g_selftest = 0;
 static std::atomic<uint64_t> g_depth_copies{0};
 
-// On the game's own list, while the depth is as the game tagged it: the
-// frame's depth is copied into a texture of ours, since the game draws the
-// next frame's over it. (Under the lock.)
+// On the game's own list, while the picture is as the game tagged it: it is
+// copied into one of three textures of ours (`kept`), since the game draws the
+// next frame's over it. `slot_of`: where a frame keeps which of them has its. (Under the lock.)
+static bool copy_tagged(const DepthTag &tag, DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags, ComPtr<ID3D12Resource> (&kept)[3], uint64_t (&kept_like)[3], int Frame::*slot_of,
+	uint32_t index, ID3D12GraphicsCommandList *list)
+{
+	const D3D12_RESOURCE_DESC desc = tag.texture->GetDesc();
+	const int slot = static_cast<int>(index % 3);
+	const uint64_t like[3] = {desc.Width, desc.Height, static_cast<uint64_t>(format)};
+	if (memcmp(like, kept_like, sizeof(like)) != 0)
+	{
+		for (ComPtr<ID3D12Resource> &old : kept)
+			if (old != nullptr)
+				g_retired.emplace_back(g_presents.load() + 600, std::move(old));
+		memcpy(kept_like, like, sizeof(like));
+		for (Frame &frame : g_frames)
+			frame.*slot_of = -1;
+	}
+	if (kept[slot] == nullptr)
+	{
+		kept[slot] = texture(format, desc.Width, desc.Height, flags);
+		if (kept[slot] == nullptr)
+			return false;
+	}
+	ID3D12Resource *ours = kept[slot].Get();
+	const D3D12_RESOURCE_STATES tagged = static_cast<D3D12_RESOURCE_STATES>(tag.state);
+	const bool readable = (tagged & D3D12_RESOURCE_STATE_COPY_SOURCE) != 0;
+	D3D12_RESOURCE_BARRIER to[2] = {transition(ours, REST, D3D12_RESOURCE_STATE_COPY_DEST), transition(tag.texture, tagged, D3D12_RESOURCE_STATE_COPY_SOURCE)};
+	D3D12_RESOURCE_BARRIER from[2] = {transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, REST), transition(tag.texture, D3D12_RESOURCE_STATE_COPY_SOURCE, tagged)};
+	list->ResourceBarrier(readable ? 1 : 2, to);
+	D3D12_TEXTURE_COPY_LOCATION source = {}, target = {};
+	source.pResource = tag.texture;
+	source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	target.pResource = ours;
+	target.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	list->CopyTextureRegion(&target, 0, 0, 0, &source, nullptr);
+	list->ResourceBarrier(readable ? 1 : 2, from);
+	frame_for(index).*slot_of = slot;
+	return true;
+}
 static void copy_depth(uint32_t index, ID3D12GraphicsCommandList *list)
 {
 	const DepthTag tag = g_depth_tag;
@@ -1123,41 +1170,26 @@ static void copy_depth(uint32_t index, ID3D12GraphicsCommandList *list)
 	default:
 		break;
 	}
-	const int slot = static_cast<int>(index % 3);
-	const uint64_t like[3] = {desc.Width, desc.Height, static_cast<uint64_t>(format)};
-	if (memcmp(like, g_depth_like, sizeof(like)) != 0)
-	{
-		for (ComPtr<ID3D12Resource> &old : g_depth)
-			if (old != nullptr)
-				g_retired.emplace_back(g_presents.load() + 600, std::move(old));
-		memcpy(g_depth_like, like, sizeof(like));
-		for (Frame &frame : g_frames)
-			frame.depth = -1;
-	}
-	if (g_depth[slot] == nullptr)
-	{
-		g_depth[slot] = texture(format, desc.Width, desc.Height, flags);
-		if (g_depth[slot] == nullptr)
-			return;
-	}
-	ID3D12Resource *ours = g_depth[slot].Get();
-	const D3D12_RESOURCE_STATES tagged = static_cast<D3D12_RESOURCE_STATES>(tag.state);
-	const bool readable = (tagged & D3D12_RESOURCE_STATE_COPY_SOURCE) != 0;
-	D3D12_RESOURCE_BARRIER to[2] = {transition(ours, REST, D3D12_RESOURCE_STATE_COPY_DEST), transition(tag.texture, tagged, D3D12_RESOURCE_STATE_COPY_SOURCE)};
-	D3D12_RESOURCE_BARRIER from[2] = {transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, REST), transition(tag.texture, D3D12_RESOURCE_STATE_COPY_SOURCE, tagged)};
-	list->ResourceBarrier(readable ? 1 : 2, to);
-	D3D12_TEXTURE_COPY_LOCATION source = {}, target = {};
-	source.pResource = tag.texture;
-	source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-	target.pResource = ours;
-	target.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-	list->CopyTextureRegion(&target, 0, 0, 0, &source, nullptr);
-	list->ResourceBarrier(readable ? 1 : 2, from);
+	if (!copy_tagged(tag, format, flags, g_depth, g_depth_like, &Frame::depth, index, list))
+		return;
 	Frame &frame = frame_for(index);
-	frame.depth = slot;
 	frame.depth_size[0] = tag.size[0] != 0 ? tag.size[0] : static_cast<uint32_t>(desc.Width);
 	frame.depth_size[1] = tag.size[1] != 0 ? tag.size[1] : desc.Height;
 	g_depth_copies.fetch_add(1, std::memory_order_relaxed);
+}
+// The motion vectors, where each belongs to one pixel of the depth: what the gun is told from the scene by (see MASK_SOURCE).
+static void copy_motion(uint32_t index, ID3D12GraphicsCommandList *list)
+{
+	const DepthTag tag = g_motion_tag;
+	if (tag.texture == nullptr || g_device == nullptr || list == nullptr)
+		return;
+	const D3D12_RESOURCE_DESC desc = tag.texture->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 || desc.Width != g_depth_like[0] || desc.Height != g_depth_like[1])
+		return;
+	if (desc.Format == DXGI_FORMAT_R16G16_FLOAT || desc.Format == DXGI_FORMAT_R16G16_TYPELESS)
+		copy_tagged(tag, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, g_motion, g_motion_like, &Frame::motion, index, list);
+	else if (desc.Format == DXGI_FORMAT_R32G32_FLOAT || desc.Format == DXGI_FORMAT_R32G32_TYPELESS)
+		copy_tagged(tag, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_FLAG_NONE, g_motion, g_motion_like, &Frame::motion, index, list);
 }
 
 static void hudlook_tagged(void *list, ID3D12Resource *picture);
@@ -1192,6 +1224,8 @@ struct Scene
 {
 	uint32_t index = 0xFFFFFFFFu;
 	ComPtr<ID3D12Resource> picture, layer;
+	// What glows on the gun, drawn apart from the frame (see sights.h).
+	ComPtr<ID3D12Resource> sight;
 	// The game was given this frame without its HUD to show (see "The HUD, laid on last").
 	bool bare = false;
 };
@@ -1566,6 +1600,7 @@ static void ui_show_bare(ID3D12GraphicsCommandList *list, ID3D12Resource *shown,
 	g_bare_frames.fetch_add(1, std::memory_order_relaxed);
 }
 
+#include "sights.h"
 
 // --- A few frames' steps, in the order they are recorded (a look, on request) ---
 
@@ -1847,6 +1882,8 @@ struct Handed
 	double pos[3] = {};
 	// When it was handed over.
 	uint64_t us = 0;
+	// The markers the game had placed for its frame by then.
+	std::shared_ptr<const markers::Marks> marks;
 };
 static Handed g_handed[16];
 static uint64_t g_handed_count = 0;
@@ -2400,6 +2437,8 @@ static void *on_set_frame_camera(void *frame, void *camera)
 	handed.drawn = own;
 	memcpy(handed.own, q, sizeof(handed.own));
 	handed.us = now;
+	handed.marks = markers::handed();
+	row("handed,%llu,%zu,%.6f,%.6f,%.6f", g_handed_count, handed.marks ? handed.marks->size() : 0, own.fwd.x, own.fwd.y, own.fwd.z);
 	handed.lead[0] = lead[0];
 	handed.lead[1] = lead[1];
 	handed.stick[0] = stick_sum[0];
@@ -2611,12 +2650,12 @@ static void step_ahead(float step)
 }
 
 // A function of the game's is made to begin with a jump to one of the add-on's: its first `moved` bytes (whole
-// instructions that run the same anywhere, 14 to 16 of them) are copied, with a jump back to the rest behind them,
+// instructions that run the same anywhere, 14 to 24 of them) are copied, with a jump back to the rest behind them,
 // and `*copy` is that copy, for the add-on's function to call. False: the game's function is as it was.
 static bool divert(uint8_t *target, size_t moved, void *ours, void **copy)
 {
 	auto *const kept = static_cast<uint8_t *>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-	if (kept == nullptr || moved < 14 || moved > 16)
+	if (kept == nullptr || moved < 14 || moved > 24)
 		return false;
 	const uint8_t jump[6] = {0xFF, 0x25, 0, 0, 0, 0};
 	const void *const back = target + moved;
@@ -2624,7 +2663,7 @@ static bool divert(uint8_t *target, size_t moved, void *ours, void **copy)
 	memcpy(kept + moved, jump, 6);
 	memcpy(kept + moved + 6, &back, 8);
 	*copy = kept;
-	uint8_t begins[16];
+	uint8_t begins[24];
 	memset(begins, 0x90, sizeof(begins));
 	memcpy(begins, jump, 6);
 	memcpy(begins + 6, &ours, 8);
@@ -2841,6 +2880,15 @@ static uint32_t on_set_constants(const sl::Constants &c, const sl::FrameToken &t
 	memcpy(frame.view_to_clip, c.camera_view_to_clip, sizeof(frame.view_to_clip));
 	frame.fov = c.camera_fov;
 	frame.depth_inverted = c.depth_inverted == 1;
+	memcpy(frame.clip_to_before, c.clip_to_prev_clip, sizeof(frame.clip_to_before));
+	frame.has_motion = sound && c.camera_motion_included == 1 && c.motion_vectors_3d != 1 && c.reset != 1;
+	for (int i = 0; i < 2; i++)
+	{
+		frame.motion_scale[i] = c.mvec_scale[i];
+		frame.has_motion = frame.has_motion && std::isfinite(c.mvec_scale[i]) && c.mvec_scale[i] != 0;
+	}
+	for (const float one : frame.clip_to_before)
+		frame.has_motion = frame.has_motion && std::isfinite(one);
 	frame.has_pos = sound;
 	for (int i = 0; i < 3; i++)
 	{
@@ -2898,6 +2946,7 @@ static uint32_t on_set_constants(const sl::Constants &c, const sl::FrameToken &t
 	frame.lead[0] = frame.lead[1] = 0;
 	frame.stick[0] = frame.stick[1] = 0;
 	frame.handed = 0;
+	frame.marks.reset();
 	// (Of the cameras that point the same way, the one that stands nearest to where Streamline is told this frame's
 	// stands, if that is within 2 millimetres: Streamline's numbers are less fine than the game's own.)
 	double nearest = 2e-3;
@@ -2931,6 +2980,7 @@ static uint32_t on_set_constants(const sl::Constants &c, const sl::FrameToken &t
 				}
 				frame.handed = g_handed_count - n;
 				memcpy(frame.handed_pos, handed.pos, sizeof(frame.handed_pos));
+				frame.marks = handed.marks;
 			}
 		}
 	}
@@ -3021,9 +3071,12 @@ static uint32_t on_set_tag(const sl::ViewportHandle &viewport, const sl::Resourc
 					layer.tagged++;
 				// SDR only. In HDR the two outputs have different transfer functions.
 				// Leave both in place for the game's own colour transform and DLSS-G.
-				if (layer.copied && with_hud != nullptr && g_bare_wanted.load(std::memory_order_relaxed) &&
-					readable(native->GetDesc().Format) == DXGI_FORMAT_R8G8B8A8_UNORM)
+				const bool bare = layer.copied && with_hud != nullptr && g_bare_wanted.load(std::memory_order_relaxed) &&
+					readable(native->GetDesc().Format) == DXGI_FORMAT_R8G8B8A8_UNORM;
+				if (bare)
 					ui_show_bare(static_cast<ID3D12GraphicsCommandList *>(list), with_hud, native, one.resource->state);
+				if (one.type == sl::BUFFER_HUDLESS)
+					sights::handed(static_cast<ID3D12GraphicsCommandList *>(list), native, one.resource->state, bare);
 			}
 			else if (native != nullptr && one.lifecycle == sl::VALID_UNTIL_PRESENT)
 			{
@@ -3033,7 +3086,9 @@ static uint32_t on_set_tag(const sl::ViewportHandle &viewport, const sl::Resourc
 			}
 			LeaveCriticalSection(&g_lock);
 		}
-		if (tags[i].type != sl::BUFFER_DEPTH)
+		if (one.type == sl::BUFFER_OUTPUT)
+			sights::g_target.store(reinterpret_cast<uint64_t>(native), std::memory_order_relaxed);
+		if (tags[i].type != sl::BUFFER_DEPTH && tags[i].type != sl::BUFFER_MOTION)
 			continue;
 		DepthTag tag;
 		if (tags[i].resource != nullptr && tags[i].resource->native != nullptr)
@@ -3044,7 +3099,7 @@ static uint32_t on_set_tag(const sl::ViewportHandle &viewport, const sl::Resourc
 			tag.size[1] = tags[i].extent.height;
 		}
 		EnterCriticalSection(&g_lock);
-		g_depth_tag = tag;
+		(tags[i].type == sl::BUFFER_DEPTH ? g_depth_tag : g_motion_tag) = tag;
 		LeaveCriticalSection(&g_lock);
 	}
 	return g_set_tag(viewport, tags, count, list);
@@ -3059,7 +3114,10 @@ static uint32_t on_evaluate_feature(uint32_t feature, const sl::FrameToken &toke
 		if (g_game_device == nullptr)
 			static_cast<ID3D12GraphicsCommandList *>(list)->GetDevice(IID_PPV_ARGS(&g_game_device));
 		if (frame_for(index).depth < 0)
+		{
 			copy_depth(index, static_cast<ID3D12GraphicsCommandList *>(list));
+			copy_motion(index, static_cast<ID3D12GraphicsCommandList *>(list));
+		}
 		LeaveCriticalSection(&g_lock);
 	}
 	return g_evaluate_feature(feature, token, inputs, count, list);
@@ -3103,6 +3161,7 @@ static void marked(uint32_t marker, const sl::FrameToken &token)
 		static uint64_t counted_layer = 0;
 		scene.layer = g_ui.tagged != counted_layer ? g_ui.copy : nullptr;
 		scene.bare = scene.layer != nullptr && scene.picture != nullptr && g_ui_bare_tag == g_ui.tagged;
+		scene.sight = scene.bare ? sights::copy_with(g_ui.tagged) : nullptr;
 		counted_layer = g_ui.tagged;
 		LeaveCriticalSection(&g_lock);
 	}
@@ -3560,6 +3619,14 @@ static void redirect_all()
 
 // --- The warp, at the present --------------------------------------------------
 
+// Clean fast turns (see g_clean). How much of a turn of `by` past the drawn camera is shown, on one axis: up to `most`,
+// the last half of it ever more slowly. A frame drawn ahead by `lead` may be turned back by that much more: when the
+// mouse stops, the view stops with it.
+static double held_turn(double by, double lead, double most)
+{
+	const double knee = most * 0.5 + (by * lead < 0 ? std::fabs(lead) : 0.0), size = std::fabs(by);
+	return size <= knee ? by : std::copysign(knee + most * 0.5 * std::tanh((size - knee) / (most * 0.5)), by);
+}
 // One warp's own things: there are four, used in turn.
 struct Own
 {
@@ -3603,6 +3670,8 @@ struct Own
 	double pos[3] = {};
 	// How far ahead of the game's own camera the frame was drawn.
 	double lead[2] = {};
+	// Clean fast turns: how far the picture may be moved (in radians; 0: any distance).
+	double clean = 0;
 	// One of the add-on's own frames between the game's (not counted with the warps of the game's frames).
 	bool extra = false;
 	// The three pictures of the pass that works out the HUD's cover, as the card is shown them.
@@ -3705,17 +3774,91 @@ static const char COVER_SOURCE[] =
 // holds is drawn nearer than the rest of the world, so the mask is filled
 // from the frame's depth: everything nearer than a distance that is set per
 // game, in metres, in framewarp-gun.txt next to the add-on (default 0.75, 0 disables).
+//
+// A long gun's barrel reaches further than that, where a wall or a table can be as near. There (up to `reach`, the
+// file's second number) the game's motion vectors tell them apart: what is held stays where it is on the screen while
+// the view turns, and what stands in the world goes the way the camera says a thing at that distance goes. (Against
+// the camera's turn alone as well as with its step: the inside of a car goes with the car, but turns with the view.)
+// While the view stands still they look alike: then what was found before is kept. It is kept for a pixel, with its
+// distance, and looked up where that pixel was in the frame before.
 static const char MASK_SOURCE[] =
 	"Texture2D<float> depth : register(t0);\n"
-	"RWTexture2D<float> mask : register(u0);\n"
-	"cbuffer how : register(b0) { float nearest; float inverted; };\n"
+	"Texture2D<float2> motion : register(t1);\n"
+	"Texture2D<float2> before : register(t2);\n"
+	"RWTexture2D<float2> found : register(u0);\n"
+	"cbuffer how : register(b0) { row_major float4x4 to_before; float2 size; float2 scale; float a; float b; float nearest; float reach; uint known; };\n"
+	// How far a point of the picture has come since the frame before, in pixels, if it stands still in the world.
+	"float2 went(float2 ndc, float d)\n"
+	"{\n"
+	"	float4 was = mul(float4(ndc, d, 1.0), to_before);\n"
+	"	return was.w > 1e-6 ? (was.xy / was.w - ndc) * float2(0.5, -0.5) * size : 1e5;\n"
+	"}\n"
 	"[numthreads(8, 8, 1)]\n"
 	"void main(uint3 id : SV_DispatchThreadID)\n"
 	"{\n"
 	"	float d = depth[id.xy];\n"
-	"	bool held = inverted > 0.5 ? d > nearest : d < nearest;\n"
-	"	mask[id.xy] = held ? 1.0 : 0.0;\n"
+	"	float z = d != a ? b / (d - a) : -1.0;\n"
+	"	float stay = 0.0;\n"
+	"	if (z > 0.0 && z < reach && all(float2(id.xy) < size))\n"
+	"	{\n"
+	"		float2 ndc = (float2(id.xy) + 0.5) / size * float2(2.0, -2.0) + float2(-1.0, 1.0);\n"
+	"		float2 by = motion[id.xy] * scale;\n"
+	"		float stays = length(by);\n"
+	"		float goes = min(length(by - went(ndc, d)), length(by - went(ndc, a)));\n"
+	"		int2 from = int2(floor(float2(id.xy) + 0.5 + (known == 2 ? by : 0.0)));\n"
+	"		float2 last = known != 0 && all(from >= 0) && all(from < int2(size)) ? before[from] : 0.0;\n"
+	"		if (abs(last.y - z) < 0.15 * z) stay = last.x;\n"
+	"		if (goes > 1.0 && stays < 0.5 * goes) stay = 1.0;\n"
+	"		else if (stays > 1.0 && goes < 0.5 * stays) stay = 0.0;\n"
+	"	}\n"
+	"	found[id.xy] = float2(z > 0.0 && z < nearest ? 1.0 : stay, z);\n"
 	"}\n";
+// The mask itself, from what that step found. (Asked for on 2026-12-25: a ghost of the gun beside the gun in a turn.)
+// A few pixels wider than the gun: the frame is drawn at a part of the screen's size, and the soft rim that is made of
+// the gun's edge reaches past the pixels its depth has. Left out of the mask, that rim went with the scene and stood
+// beside the gun as a line of its colour. And where the gun is in this picture: one that frame generation made is of a
+// moment before its frame's (by `behind` of a frame), and the gun, which sways in a turn, was somewhere else then.
+static const char SPREAD_SOURCE[] =
+	"Texture2D<float2> found : register(t0);\n"
+	"Texture2D<float2> motion : register(t1);\n"
+	"RWTexture2D<float> mask : register(u0);\n"
+	"cbuffer how : register(b0) { float2 size; float2 scale; float behind; int wider; };\n"
+	"static const int2 ways[8] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1)};\n"
+	"bool held(int2 p) { return all(p >= 0) && all(p < int2(size)) && found[p].x > 0.5; }\n"
+	"[numthreads(8, 8, 1)]\n"
+	"void main(uint3 id : SV_DispatchThreadID)\n"
+	"{\n"
+	"	int2 p = id.xy;\n"
+	"	if (behind != 0.0)\n"
+	"	{\n"
+	// (How far the gun has come since the frame before: as the nearest of its pixels says.)
+	"		int2 near = p;\n"
+	"		bool any_held = held(p);\n"
+	"		[loop] for (int out_by = 2; out_by <= 64 && !any_held; out_by *= 2)\n"
+	"			[loop] for (int k = 0; k < 8 && !any_held; k++)\n"
+	"			{\n"
+	"				near = p + ways[k] * out_by;\n"
+	"				any_held = held(near);\n"
+	"			}\n"
+	"		if (any_held) p -= int2(round(clamp(motion[near] * scale * behind, -64.0, 64.0)));\n"
+	"	}\n"
+	"	bool stays = false;\n"
+	"	[loop] for (int y = -wider; y <= wider && !stays; y++)\n"
+	"		[loop] for (int x = -wider; x <= wider && !stays; x++)\n"
+	"			stays = x * x + y * y <= wider * wider && held(p + int2(x, y));\n"
+	"	mask[id.xy] = stays ? 1.0 : 0.0;\n"
+	"}\n";
+struct SpreadTold
+{
+	float size[2], scale[2], behind;
+	int32_t wider;
+};
+// What that step is told, as its shader has it.
+struct MaskTold
+{
+	float to_before[16], size[2], scale[2], a, b, nearest, reach;
+	uint32_t known;
+};
 // The HUD on a picture frame generation made. (These two steps are the add-on's, not NVIDIA's.) Such a picture has
 // the HUD in it and the game hands over none without. What the HUD added to the game's last frame (that frame with
 // the HUD less that frame without it) is kept, and taken off the made picture: that is its picture without the HUD,
@@ -3789,6 +3932,96 @@ static const char LAST_SOURCE[] =
 	"	float4 with = layer[id.xy];\n"
 	"	shown[id.xy] = float4(saturate(with.rgb + (1.0 - with.a) * (picture[id.xy].rgb - scene[id.xy].rgb)), 1.0);\n"
 	"}\n";
+// The same, with the markers that belong to a place in the world (the quest's, a vehicle's: see markers.h) taken off
+// where the game drew them and laid where their place is in the picture as it was warped. The game draws them where its
+// own camera sees that place: left there, they slide over the scene by all the frame was drawn ahead and warped by.
+// Each is known by the boxes around its icon and its texts, in the picture the HUD was drawn for. Where its place is now
+// is worked out from the cameras the card ran the warp with (as late as the warp's own aim), and it is moved by whole
+// pixels, as the game does, so its texts stay sharp.
+static const char MARKS_SOURCE[] =
+	"Texture2D<float4> picture : register(t0);\n"
+	"Texture2D<float4> layer : register(t1);\n"
+	"Texture2D<float4> scene : register(t2);\n"
+	"RWTexture2D<float4> shown : register(u0);\n"
+	"cbuffer cameras : register(b0) { row_major float4x4 to_drawn; row_major float4x4 from_drawn; };\n"
+	"cbuffer marks : register(b1) { float2 size; uint count; uint unused; float4 boxes[64]; float4 clips[64]; float4 at[64]; };\n"
+	"groupshared int2 by[64];\n"
+	"groupshared uint touched[2];\n"
+	"bool inside(int2 p, float4 box) { return all(p >= int2(box.xy)) && all(p < int2(box.zw)); }\n"
+	"bool touches(int2 tile, float4 box) { return all(tile + 8 > int2(box.xy)) && all(tile < int2(box.zw)); }\n"
+	"[numthreads(8, 8, 1)]\n"
+	"void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint i : SV_GroupIndex)\n"
+	"{\n"
+	"	if (i < 2) touched[i] = 0;\n"
+	"	GroupMemoryBarrierWithGroupSync();\n"
+	// (Each of the group's 64 looks at one box: how far it is moved, and whether it has to do with these 64 pixels.)
+	"	if (i < count)\n"
+	"	{\n"
+	"		float4 now = mul(clips[i], from_drawn);\n"
+	"		float2 place = now.w > 1e-4 ? (float2(now.x, -now.y) / now.w + 1.0) * 0.5 * size : -1e5;\n"
+	"		by[i] = int2(round(clamp(place - at[i].xy, -1e5, 1e5)));\n"
+	"		int2 tile = group.xy * 8;\n"
+	"		if (touches(tile, boxes[i]) || touches(tile - by[i], boxes[i]))\n"
+	"			InterlockedOr(touched[i >> 5], 1u << (i & 31));\n"
+	"	}\n"
+	"	GroupMemoryBarrierWithGroupSync();\n"
+	"	int2 p = id.xy;\n"
+	"	uint2 left = uint2(touched[0], touched[1]);\n"
+	"	float3 under = picture[p].rgb;\n"
+	"	bool lifted = false;\n"
+	"	uint word, k;\n"
+	"	[loop] for (word = 0; word < 2; word++)\n"
+	"		[loop] for (uint bits = left[word]; bits != 0; bits &= bits - 1)\n"
+	"			lifted = lifted || inside(p, boxes[word * 32 + firstbitlow(bits)]);\n"
+	"	float4 with = layer[p];\n"
+	"	float3 rgb = lifted ? under : with.rgb + (1.0 - with.a) * (under - scene[p].rgb);\n"
+	// (A marker's boxes are next to each other, and are moved alike: it is laid once where they overlap.)
+	"	float laid = 0;\n"
+	"	[loop] for (word = 0; word < 2; word++)\n"
+	"		[loop] for (uint bits = left[word]; bits != 0; bits &= bits - 1)\n"
+	"		{\n"
+	"			k = word * 32 + firstbitlow(bits);\n"
+	"			int2 q = p - by[k];\n"
+	"			if (at[k].z == laid || !inside(q, boxes[k]) || any(q < 0) || any(q >= int2(size))) continue;\n"
+	"			laid = at[k].z;\n"
+	"			with = layer[q];\n"
+	"			rgb = with.rgb + (1.0 - with.a) * (rgb - scene[q].rgb);\n"
+	"		}\n"
+	"	shown[p] = float4(saturate(rgb), 1.0);\n"
+	"}\n";
+// What glows on the gun laid on a picture that has none of it (see sights.h): the light a shown colour stands for is
+// looked up in the game's measured tone curve, what glows is laid on it as the game blends it, and the shown colour
+// changes by what that makes of it. Where nothing glows the picture stays as it is, to the bit.
+static const char SIGHT_SOURCE[] =
+	"Texture2D<float4> picture : register(t0);\n"
+	"Texture2D<float4> glow : register(t1);\n"
+	"RWTexture2D<float4> shown : register(u0);\n"
+	"cbuffer curve : register(b1) { float4 at[33]; };\n"
+	"float3 shows(float3 light)\n"
+	"{\n"
+	"	float3 k = clamp((log2(max(light, 1e-6)) + 10.0) * 2.0, 0.0, 31.999);\n"
+	"	int3 i = int3(k);\n"
+	"	float3 low = float3(at[i.x].x, at[i.y].y, at[i.z].z), high = float3(at[i.x + 1].x, at[i.y + 1].y, at[i.z + 1].z);\n"
+	"	return lerp(low, high, k - i);\n"
+	"}\n"
+	"[numthreads(8, 8, 1)]\n"
+	"void main(uint3 id : SV_DispatchThreadID)\n"
+	"{\n"
+	"	float4 under = picture[id.xy], over = glow[id.xy];\n"
+	"	over = float4(max(over.rgb, 0.0), saturate(over.a));\n"
+	"	if (any(over > 0.0))\n"
+	"	{\n"
+	"		float3 k = 0.0;\n"
+	"		[loop] for (int i = 0; i < 32; i++)\n"
+	"		{\n"
+	"			float3 low = at[i].rgb, high = at[i + 1].rgb;\n"
+	"			k = under.rgb >= low && high > low ? i + saturate((under.rgb - low) / max(high - low, 1e-6)) : k;\n"
+	"		}\n"
+	"		float3 light = exp2(k * 0.5 - 10.0);\n"
+	"		under.rgb = saturate(under.rgb + shows(light * (1.0 - over.a) + over.rgb) - shows(light));\n"
+	"	}\n"
+	"	shown[id.xy] = float4(under.rgb, 1.0);\n"
+	"}\n";
 // A smear over the edge the warp had to make up. (The add-on's own, not NVIDIA's; asked for on 2026-12-12 to hide
 // that edge better. Off at 0 in the menu.) When the picture is turned, the strip that comes into view at the
 // screen's edge was never drawn: NVIDIA's runtime fills it in. Which pixels those are is worked out from the same
@@ -3844,6 +4077,15 @@ static bool g_smear_tried = false;
 // How strong (the menu's "Edge blur"): 0 off.
 static std::atomic<float> g_smear{0.0f};
 static std::atomic<uint64_t> g_smears{0};
+// Clean fast turns (the menu's; asked for on 2026-12-25): how far a fast turn may move the picture, in degrees. 0: any
+// distance. What is wrong in a warped picture (the made-up edge, the made-up scene beside the gun) is as wide as the
+// picture was moved, so past this the view is let lag a little instead. (Drawing the picture closer to put the edge off
+// the screen was tried in play the same day: the view was seen to zoom in and out with every turn, and it was taken out. Nor was filling the strip that the gun hid in the add-on in place
+// of NVIDIA's runtime any better: stretched, the scene bent beside the gun; unturned, its lines broke there.)
+static constexpr float CLEAN_MOST = 3.0f;
+static std::atomic<float> g_clean{0.0f};
+static ComPtr<ID3D12RootSignature> g_spread_signature;
+static ComPtr<ID3D12PipelineState> g_spread_pipeline;
 static ComPtr<ID3D12RootSignature> g_cover_signature, g_mask_signature, g_apart_signature, g_unhud_signature, g_swap_signature, g_last_signature;
 static ComPtr<ID3D12PipelineState> g_cover_pipeline, g_mask_pipeline, g_apart_pipeline, g_unhud_pipeline, g_swap_pipeline, g_last_pipeline;
 static ComPtr<ID3D12RootSignature> g_pq_scene_signature;
@@ -3861,31 +4103,62 @@ static ComPtr<ID3D12Resource> g_cover, g_mask;
 // (The two before each, and before the frame's own picture: see turn_pictures.)
 static ComPtr<ID3D12Resource> g_colour_before[2], g_cover_before[2], g_mask_before[2];
 static uint64_t g_mask_like[2] = {};
+// What the mask's step found of the gun beyond the nearest distance, in the frame it last ran for and the one before.
+static ComPtr<ID3D12Resource> g_found[2];
+static uint32_t g_found_of = 0, g_found_known = 0;
 static bool g_passes_tried = false, g_passes = false;
-static constexpr float DEFAULT_VIEWMODEL_METRES = 0.75f;
+static ComPtr<ID3D12RootSignature> g_marks_signature;
+static ComPtr<ID3D12PipelineState> g_marks_pipeline, g_sight_pipeline;
+// The cameras of the last warp as the card ran it: copied right after it, for the step above.
+static ComPtr<ID3D12Resource> g_marks_cameras;
+// The picture being presented: the camera it was drawn with and which moment it is of (counted in the game's frames:
+// 9.5 is halfway from the 9th to the 10th), and whether it was warped. (The thread that presents.)
+struct Shown
+{
+	bool known = false, warped = false;
+	Axes axes = {};
+	double pos[3] = {}, moment = 0;
+	float view_to_clip[16] = {};
+};
+static Shown g_shown;
+static constexpr float DEFAULT_VIEWMODEL_METRES = 0.75f, DEFAULT_VIEWMODEL_REACH = 2.5f;
+// How much wider than the gun its mask is, in pixels of the frame's own (DLSS's input) size.
+static constexpr int DEFAULT_VIEWMODEL_WIDER = 2, VIEWMODEL_WIDER_MOST = 8;
+static std::atomic<int> g_gun_wider{DEFAULT_VIEWMODEL_WIDER};
 static constexpr const wchar_t *VIEWMODEL_FILE = L"framewarp-gun.txt";
-static std::atomic<float> g_gun_metres{DEFAULT_VIEWMODEL_METRES};
+static std::atomic<float> g_gun_metres{DEFAULT_VIEWMODEL_METRES}, g_gun_reach{DEFAULT_VIEWMODEL_REACH};
 
 static void load_viewmodel_distance(bool startup = false)
 {
 	const auto path = beside(VIEWMODEL_FILE);
-	float metres = DEFAULT_VIEWMODEL_METRES;
+	float metres = DEFAULT_VIEWMODEL_METRES, reach = DEFAULT_VIEWMODEL_REACH;
+	int wider = DEFAULT_VIEWMODEL_WIDER;
 	if (FILE *file = _wfsopen(path.c_str(), L"rb", _SH_DENYNO))
 	{
 		// Keep the previous behaviour for explicit zero and invalid overrides.
-		if (fscanf(file, "%f", &metres) != 1 || !(metres > 0 && metres < 100))
+		const int read = fscanf(file, "%f %f %d", &metres, &reach, &wider);
+		if (read < 1 || !(metres > 0 && metres < 100))
 			metres = 0;
+		if (read < 2)
+			reach = DEFAULT_VIEWMODEL_REACH;
+		if (metres == 0 || !(reach > 0 && reach < 100))
+			reach = 0;
 		fclose(file);
 	}
 	else if (errno != ENOENT)
 		return; // A temporarily locked file is not a request to reset the distance.
-	if (g_gun_metres.exchange(metres) != metres || startup)
-		say("Frame Warp: what is nearer than %.3f metres is left out of the warp (framewarp-gun.txt; 0: nothing)", metres);
+	wider = std::clamp(wider, 0, VIEWMODEL_WIDER_MOST);
+	if (g_gun_wider.exchange(wider) != wider || startup)
+		say("Frame Warp: the gun's mask is %d pixels wider than the gun (framewarp-gun.txt, the third number)", wider);
+	const bool changed = g_gun_metres.exchange(metres) != metres;
+	if (g_gun_reach.exchange(reach) != reach || changed || startup)
+		say("Frame Warp: what is nearer than %.3f metres is left out of the warp, and up to %.3f metres what stays with the view as it turns (framewarp-gun.txt; 0: nothing)",
+			metres, reach);
 }
 
-// A compute pass that reads `reads` textures and writes one (and takes two numbers, if `numbers`).
-static bool one_pass(const char *source, size_t size, const char *name, uint32_t reads, bool numbers, ComPtr<ID3D12RootSignature> &signature,
-	ComPtr<ID3D12PipelineState> &pipeline)
+// A compute pass that reads `reads` textures and writes `writes` (and takes so many numbers).
+static bool one_pass(const char *source, size_t size, const char *name, uint32_t reads, ComPtr<ID3D12RootSignature> &signature,
+	ComPtr<ID3D12PipelineState> &pipeline, uint32_t writes = 1, uint32_t numbers = 0)
 {
 	ID3D12Device *device = g_list_device.Get();
 	ComPtr<ID3DBlob> code, errors, blob;
@@ -3899,7 +4172,7 @@ static bool one_pass(const char *source, size_t size, const char *name, uint32_t
 	ranges[0].NumDescriptors = reads;
 	ranges[0].OffsetInDescriptorsFromTableStart = 0;
 	ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-	ranges[1].NumDescriptors = 1;
+	ranges[1].NumDescriptors = writes;
 	ranges[1].OffsetInDescriptorsFromTableStart = reads;
 	D3D12_ROOT_PARAMETER parameters[2] = {};
 	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -3907,9 +4180,9 @@ static bool one_pass(const char *source, size_t size, const char *name, uint32_t
 	parameters[0].DescriptorTable.pDescriptorRanges = ranges;
 	parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
 	parameters[1].Constants.ShaderRegister = 0;
-	parameters[1].Constants.Num32BitValues = 2;
+	parameters[1].Constants.Num32BitValues = numbers;
 	D3D12_ROOT_SIGNATURE_DESC desc = {};
-	desc.NumParameters = numbers ? 2 : 1;
+	desc.NumParameters = numbers != 0 ? 2 : 1;
 	desc.pParameters = parameters;
 	if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
 		FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&signature))))
@@ -3920,27 +4193,71 @@ static bool one_pass(const char *source, size_t size, const char *name, uint32_t
 	return SUCCEEDED(device->CreateComputePipelineState(&state, IID_PPV_ARGS(&pipeline)));
 }
 
+// The steps of the picture's last touches (the markers moved, the gun's glow): three pictures read and one written, the
+// cameras, and the markers or the curve.
+static bool marks_pass()
+{
+	ID3D12Device *device = g_list_device.Get();
+	ComPtr<ID3DBlob> code, sight, errors, blob;
+	if (FAILED(D3DCompile(MARKS_SOURCE, sizeof(MARKS_SOURCE) - 1, "marks", nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, &errors)) ||
+		FAILED(D3DCompile(SIGHT_SOURCE, sizeof(SIGHT_SOURCE) - 1, "sight", nullptr, nullptr, "main", "cs_5_0", 0, 0, &sight, errors.ReleaseAndGetAddressOf())))
+	{
+		say("Frame Warp: the pass '%s' did not compile: %s", "marks", errors != nullptr ? static_cast<const char *>(errors->GetBufferPointer()) : "?");
+		return false;
+	}
+	const D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 3}};
+	D3D12_ROOT_PARAMETER parameters[3] = {};
+	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	parameters[0].DescriptorTable = {2, ranges};
+	parameters[1].ParameterType = parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+	parameters[2].Descriptor.ShaderRegister = 1;
+	D3D12_ROOT_SIGNATURE_DESC desc = {};
+	desc.NumParameters = 3;
+	desc.pParameters = parameters;
+	if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
+		FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g_marks_signature))))
+		return false;
+	D3D12_COMPUTE_PIPELINE_STATE_DESC state = {};
+	state.pRootSignature = g_marks_signature.Get();
+	state.CS = {sight->GetBufferPointer(), sight->GetBufferSize()};
+	if (FAILED(device->CreateComputePipelineState(&state, IID_PPV_ARGS(&g_sight_pipeline))))
+		return false;
+	state.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+	D3D12_HEAP_PROPERTIES heap = {};
+	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+	D3D12_RESOURCE_DESC buffer = {};
+	buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	buffer.Width = 256;
+	buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
+	buffer.SampleDesc.Count = 1;
+	buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_marks_cameras))) &&
+		SUCCEEDED(device->CreateComputePipelineState(&state, IID_PPV_ARGS(&g_marks_pipeline)));
+}
+
 static bool pass_objects()
 {
 	if (g_passes_tried)
 		return g_passes;
 	g_passes_tried = true;
-	if (!one_pass(COVER_SOURCE, sizeof(COVER_SOURCE) - 1, "cover", 2, false, g_cover_signature, g_cover_pipeline) ||
-		!one_pass(MASK_SOURCE, sizeof(MASK_SOURCE) - 1, "mask", 1, true, g_mask_signature, g_mask_pipeline) ||
-		!one_pass(APART_SOURCE, sizeof(APART_SOURCE) - 1, "apart", 2, false, g_apart_signature, g_apart_pipeline) ||
-		!one_pass(UNHUD_SOURCE, sizeof(UNHUD_SOURCE) - 1, "unhud", 2, false, g_unhud_signature, g_unhud_pipeline) ||
-		!one_pass(SWAP_SOURCE, sizeof(SWAP_SOURCE) - 1, "swap", 3, false, g_swap_signature, g_swap_pipeline) ||
-		!one_pass(PQ_SCENE_SOURCE, sizeof(PQ_SCENE_SOURCE) - 1, "PQ scene", 3, false, g_pq_scene_signature, g_pq_scene_pipeline) ||
-		!one_pass(LAST_SOURCE, sizeof(LAST_SOURCE) - 1, "last", 3, false, g_last_signature, g_last_pipeline))
+	if (!one_pass(COVER_SOURCE, sizeof(COVER_SOURCE) - 1, "cover", 2, g_cover_signature, g_cover_pipeline) ||
+		!one_pass(MASK_SOURCE, sizeof(MASK_SOURCE) - 1, "mask", 3, g_mask_signature, g_mask_pipeline, 1, sizeof(MaskTold) / 4) ||
+		!one_pass(SPREAD_SOURCE, sizeof(SPREAD_SOURCE) - 1, "spread", 2, g_spread_signature, g_spread_pipeline, 1, sizeof(SpreadTold) / 4) ||
+		!one_pass(APART_SOURCE, sizeof(APART_SOURCE) - 1, "apart", 2, g_apart_signature, g_apart_pipeline) ||
+		!one_pass(UNHUD_SOURCE, sizeof(UNHUD_SOURCE) - 1, "unhud", 2, g_unhud_signature, g_unhud_pipeline) ||
+		!one_pass(SWAP_SOURCE, sizeof(SWAP_SOURCE) - 1, "swap", 3, g_swap_signature, g_swap_pipeline) ||
+		!one_pass(PQ_SCENE_SOURCE, sizeof(PQ_SCENE_SOURCE) - 1, "PQ scene", 3, g_pq_scene_signature, g_pq_scene_pipeline) ||
+		!one_pass(LAST_SOURCE, sizeof(LAST_SOURCE) - 1, "last", 3, g_last_signature, g_last_pipeline) || !marks_pass())
 		return false;
 	for (Own &own : g_own)
 	{
-		// (Three for the cover's pass, two for the mask's, and three each for the three passes of frame generation's HUD.)
+		// (Three for the cover's pass, two not used, and three each for the three passes of frame generation's HUD.)
 		D3D12_DESCRIPTOR_HEAP_DESC heap = {};
 		heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
 		// (And for the black view: three for the picture of places, seven for the picture shown. Then four for the
-		// step that puts the game's frame under the HUD of a made picture, and three for the edge's smear.)
-		heap.NumDescriptors = 32;
+		// step that puts the game's frame under the HUD of a made picture, three for the edge's smear, and at 32 the
+		// seven of the gun's mask.)
+		heap.NumDescriptors = 39;
 		heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 		if (FAILED(g_list_device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&own.views))))
 			return false;
@@ -4009,9 +4326,11 @@ static void two_into_one(ID3D12GraphicsCommandList *list, Own &own, uint32_t slo
 	list->ResourceBarrier(1, &barrier);
 }
 
-// On `list`: a pass that reads three pictures and writes a fourth, its views at `slot` of the heap.
+// On `list`: a pass that reads three pictures and writes a fourth, its views at `slot` of the heap. (And reads two
+// buffers, if there are any.)
 static void three_into_one(ID3D12GraphicsCommandList *list, ID3D12DescriptorHeap *views, uint32_t slot, ID3D12RootSignature *signature, ID3D12PipelineState *pipeline,
-	ID3D12Resource *first, ID3D12Resource *second, ID3D12Resource *third, ID3D12Resource *into, uint32_t width, uint32_t height)
+	ID3D12Resource *first, ID3D12Resource *second, ID3D12Resource *third, ID3D12Resource *into, uint32_t width, uint32_t height,
+	D3D12_GPU_VIRTUAL_ADDRESS cameras = 0, D3D12_GPU_VIRTUAL_ADDRESS marks = 0)
 {
 	ID3D12Device *device = g_list_device.Get();
 	const uint32_t step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -4030,6 +4349,11 @@ static void three_into_one(ID3D12GraphicsCommandList *list, ID3D12DescriptorHeap
 	list->SetComputeRootSignature(signature);
 	list->SetPipelineState(pipeline);
 	list->SetComputeRootDescriptorTable(0, table);
+	if (marks != 0)
+	{
+		list->SetComputeRootConstantBufferView(1, cameras);
+		list->SetComputeRootConstantBufferView(2, marks);
+	}
 	D3D12_RESOURCE_BARRIER barrier = transition(into, REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 	list->ResourceBarrier(1, &barrier);
 	list->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
@@ -4038,8 +4362,8 @@ static void three_into_one(ID3D12GraphicsCommandList *list, ID3D12DescriptorHeap
 }
 
 // Whether the picture being presented, of the game's frame `index`, has no HUD in it; and that frame's copies (the
-// frame's own; or, before the game has said it presents it, the frame before's).
-static bool bare_picture(uint32_t index, ComPtr<ID3D12Resource> *layer, ComPtr<ID3D12Resource> *scene)
+// frame's own; or, before the game has said it presents it, the frame before's), and whose they are.
+static bool bare_picture(uint32_t index, ComPtr<ID3D12Resource> *layer, ComPtr<ID3D12Resource> *scene, uint32_t *of = nullptr, ComPtr<ID3D12Resource> *sight = nullptr)
 {
 	bool bare = false;
 	EnterCriticalSection(&g_lock);
@@ -4053,6 +4377,10 @@ static bool bare_picture(uint32_t index, ComPtr<ID3D12Resource> *layer, ComPtr<I
 			*layer = one.layer;
 		if (scene != nullptr)
 			*scene = one.picture;
+		if (of != nullptr)
+			*of = one.index;
+		if (sight != nullptr)
+			*sight = one.sight;
 		break;
 	}
 	LeaveCriticalSection(&g_lock);
@@ -4294,7 +4622,7 @@ static bool look_objects(DXGI_FORMAT format, uint64_t width, uint32_t height)
 	if (!g_look_tried)
 	{
 		g_look_tried = true;
-		g_look_ready = one_pass(CODES_SOURCE, sizeof(CODES_SOURCE) - 1, "codes", 2, false, g_codes_signature, g_codes_pipeline) && look_pass();
+		g_look_ready = one_pass(CODES_SOURCE, sizeof(CODES_SOURCE) - 1, "codes", 2, g_codes_signature, g_codes_pipeline) && look_pass();
 	}
 	if (!g_look_ready)
 		return false;
@@ -4384,8 +4712,11 @@ static void unfreeze()
 	say("Frame Warp: the frame is no longer frozen");
 }
 
-// On `list`: the mask from the frame's depth (a texture the depth's size).
-static bool work_out_mask(ID3D12GraphicsCommandList *list, Own &own, ID3D12Resource *depth, float nearest, bool inverted)
+// On `list`: the mask of `frame` from its depth (a texture the depth's size) and, if it has them, its
+// motion vectors. (More than once for a frame that is shown as more than one picture: what is found is the same, and
+// the mask is put where the gun is in a picture `behind` of a frame before it.)
+static bool work_out_mask(ID3D12GraphicsCommandList *list, ID3D12DescriptorHeap *views, uint32_t first, const Frame &frame, ID3D12Resource *depth, ID3D12Resource *motion,
+	float nearest, float reach, float behind = 0, int wider = 0)
 {
 	if (!pass_objects())
 		return false;
@@ -4395,7 +4726,7 @@ static bool work_out_mask(ID3D12GraphicsCommandList *list, Own &own, ID3D12Resou
 	if (g_mask_like[0] != desc.Width || g_mask_like[1] != desc.Height)
 	{
 		EnterCriticalSection(&g_lock);
-		for (ComPtr<ID3D12Resource> *old : {std::addressof(g_mask), std::addressof(g_mask_before[0]), std::addressof(g_mask_before[1])})
+		for (ComPtr<ID3D12Resource> *old : {std::addressof(g_mask), std::addressof(g_mask_before[0]), std::addressof(g_mask_before[1]), std::addressof(g_found[0]), std::addressof(g_found[1])})
 			if (*old != nullptr)
 				g_retired.emplace_back(g_presents.load() + 600, std::move(*old));
 		LeaveCriticalSection(&g_lock);
@@ -4409,27 +4740,81 @@ static bool work_out_mask(ID3D12GraphicsCommandList *list, Own &own, ID3D12Resou
 		g_mask_like[0] = desc.Width;
 		g_mask_like[1] = desc.Height;
 	}
+	if (g_found[0] == nullptr || g_found[1] == nullptr)
+	{
+		for (ComPtr<ID3D12Resource> &one : g_found)
+			if ((one = texture(DXGI_FORMAT_R16G16_FLOAT, desc.Width, desc.Height, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) == nullptr)
+				return false;
+		g_found_of = frame.index;
+		g_found_known = 0;
+	}
+	else if (g_found_of != frame.index)
+	{
+		// (Along the motion vectors only from the frame right before: they go no further back.)
+		std::swap(g_found[0], g_found[1]);
+		g_found_known = frame.index - g_found_of == 1 ? 2 : 1;
+		g_found_of = frame.index;
+	}
+	MaskTold told = {};
+	memcpy(told.to_before, frame.clip_to_before, sizeof(told.to_before));
+	told.size[0] = static_cast<float>(frame.depth_size[0]);
+	told.size[1] = static_cast<float>(frame.depth_size[1]);
+	told.scale[0] = frame.motion_scale[0] * told.size[0];
+	told.scale[1] = frame.motion_scale[1] * told.size[1];
+	told.a = frame.view_to_clip[10];
+	told.b = frame.view_to_clip[14];
+	told.nearest = nearest;
+	told.reach = motion != nullptr && frame.has_motion ? reach : 0.0f;
+	told.known = g_found_known;
 	ID3D12Device *device = g_list_device.Get();
 	const uint32_t step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-	D3D12_CPU_DESCRIPTOR_HANDLE at = own.views->GetCPUDescriptorHandleForHeapStart();
-	at.ptr += 3ull * step;
+	D3D12_CPU_DESCRIPTOR_HANDLE at = views->GetCPUDescriptorHandleForHeapStart();
+	at.ptr += static_cast<size_t>(first) * step;
+	D3D12_SHADER_RESOURCE_VIEW_DESC none = {};
+	none.Format = DXGI_FORMAT_R16G16_FLOAT;
+	none.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	none.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	none.Texture2D.MipLevels = 1;
 	device->CreateShaderResourceView(depth, nullptr, at);
 	at.ptr += step;
+	device->CreateShaderResourceView(motion, motion != nullptr ? nullptr : &none, at);
+	at.ptr += step;
+	device->CreateShaderResourceView(g_found[1].Get(), nullptr, at);
+	at.ptr += step;
+	device->CreateUnorderedAccessView(g_found[0].Get(), nullptr, nullptr, at);
+	at.ptr += step;
+	device->CreateShaderResourceView(g_found[0].Get(), nullptr, at);
+	at.ptr += step;
+	device->CreateShaderResourceView(motion, motion != nullptr ? nullptr : &none, at);
+	at.ptr += step;
 	device->CreateUnorderedAccessView(g_mask.Get(), nullptr, nullptr, at);
-	D3D12_GPU_DESCRIPTOR_HANDLE table = own.views->GetGPUDescriptorHandleForHeapStart();
-	table.ptr += 3ull * step;
-	ID3D12DescriptorHeap *heaps[] = {own.views.Get()};
-	list->SetDescriptorHeaps(1, heaps);
+	D3D12_GPU_DESCRIPTOR_HANDLE table = views->GetGPUDescriptorHandleForHeapStart();
+	table.ptr += static_cast<uint64_t>(first) * step;
+	list->SetDescriptorHeaps(1, &views);
 	list->SetComputeRootSignature(g_mask_signature.Get());
 	list->SetPipelineState(g_mask_pipeline.Get());
 	list->SetComputeRootDescriptorTable(0, table);
-	const float how[2] = {nearest, inverted ? 1.0f : 0.0f};
-	list->SetComputeRoot32BitConstants(1, 2, how, 0);
-	D3D12_RESOURCE_BARRIER barrier = transition(g_mask.Get(), REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-	list->ResourceBarrier(1, &barrier);
-	list->Dispatch(static_cast<uint32_t>((desc.Width + 7) / 8), (desc.Height + 7) / 8, 1);
-	barrier = transition(g_mask.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST);
-	list->ResourceBarrier(1, &barrier);
+	list->SetComputeRoot32BitConstants(1, sizeof(told) / 4, &told, 0);
+	const uint32_t groups[2] = {static_cast<uint32_t>((desc.Width + 7) / 8), (desc.Height + 7) / 8};
+	D3D12_RESOURCE_BARRIER barriers[2] = {transition(g_found[0].Get(), REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+	list->ResourceBarrier(1, barriers);
+	list->Dispatch(groups[0], groups[1], 1);
+	SpreadTold spread = {};
+	memcpy(spread.size, told.size, sizeof(spread.size));
+	memcpy(spread.scale, told.scale, sizeof(spread.scale));
+	spread.behind = motion != nullptr && frame.has_motion ? behind : 0.0f;
+	spread.wider = wider;
+	table.ptr += 4ull * step;
+	list->SetComputeRootSignature(g_spread_signature.Get());
+	list->SetPipelineState(g_spread_pipeline.Get());
+	list->SetComputeRootDescriptorTable(0, table);
+	list->SetComputeRoot32BitConstants(1, sizeof(spread) / 4, &spread, 0);
+	barriers[0] = transition(g_found[0].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST);
+	barriers[1] = transition(g_mask.Get(), REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	list->ResourceBarrier(2, barriers);
+	list->Dispatch(groups[0], groups[1], 1);
+	barriers[0] = transition(g_mask.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST);
+	list->ResourceBarrier(1, barriers);
 	return true;
 }
 
@@ -4755,6 +5140,16 @@ static uint64_t report_to_aim_by(uint64_t newest, uint64_t floor, uint64_t now, 
 	return report;
 }
 
+// Clean fast turns: the camera to show in place of `wanted`.
+static Axes clean_aim(const Own &own, const Axes &wanted)
+{
+	if (!(own.clean > 0))
+		return wanted;
+	const double by[2] = {wrapped(heading_of(wanted.fwd) - heading_of(own.rendered.fwd)), pitch_of(wanted.fwd) - pitch_of(own.rendered.fwd)};
+	const double held[2] = {held_turn(by[0], own.lead[0], own.clean), held_turn(by[1], own.lead[1], own.clean)};
+	return held[0] == by[0] && held[1] == by[1] ? wanted : turned(wanted, held[0] - by[0], held[1] - by[1]);
+}
+
 // The warp's cameras once more, with the mouse as it is now (or as it was the input delay ago). (Under g_late_lock.)
 static bool aim_again(Own &own, uint64_t now, uint64_t *selected = nullptr)
 {
@@ -4784,10 +5179,11 @@ static bool aim_again(Own &own, uint64_t now, uint64_t *selected = nullptr)
 		turn[1] = own.per_count[1] * counts[1] + sticked[1];
 		turn[1] = (std::fabs(game_pitch) < steepest ? std::clamp(game_pitch + turn[1], -steepest, steepest) : game_pitch) - pitch;
 	}
-	const Axes target = turned(own.axes, turn[0], turn[1]);
+	const Axes wanted = turned(own.axes, turn[0], turn[1]);
 	// (Too far: the cameras stay as they were written at the present.)
-	if (!(between(own.axes.fwd, target.fwd) < 0.6))
+	if (!(between(own.axes.fwd, wanted.fwd) < 0.6))
 		return false;
+	const Axes target = own.extra ? wanted : clean_aim(own, wanted);
 	float rendered[16], aimed[16], both[32];
 	// To where the newest camera the game has handed over stands by now.
 	double moved[3] = {};
@@ -4817,7 +5213,7 @@ static bool aim_again(Own &own, uint64_t now, uint64_t *selected = nullptr)
 	rec("A,%llu,%llu,%llu,%.7f,%.7f,%d\n", now, own.handed, used, turn[0], turn[1], own.extra ? 1 : 0);
 	if (own.extra)
 		return true;
-	const double by = between(own.axes.fwd, target.fwd), bare = between(turned(own.axes, -own.lead[0], -own.lead[1]).fwd, target.fwd);
+	const double by = between(own.axes.fwd, target.fwd), bare = between(turned(own.axes, -own.lead[0], -own.lead[1]).fwd, wanted.fwd);
 	g_final.count++;
 	g_final.sum += by;
 	g_final.most = std::max(g_final.most, by);
@@ -6332,6 +6728,7 @@ static void line(uint64_t presents)
 				looked.off[1][3] / looked.fits * deg);
 	}
 	views::report();
+	markers::report();
 	if (ahead.handed != 0 && (ahead.turned != 0 || g_ahead_share.load() > 0))
 		say("Frame Warp ahead: the game handed %llu cameras to its frames; %llu were turned ahead (by %.2f degrees on average, at most %.2f; "
 			"%.2f of the %.1f ms from a camera to its warp), %llu of them on one axis alone, the other not being trusted; of the cameras the game then drew with, %llu were known as handed over and %llu "
@@ -6412,6 +6809,7 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 {
 	const uint64_t presents = g_presents.fetch_add(1, std::memory_order_relaxed) + 1;
 	line(presents);
+	g_shown = Shown{};
 
 	// F10: on and off.
 	static bool held = false;
@@ -6468,7 +6866,7 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	const uint64_t now = now_us();
 	const int64_t mouse[2] = {g_mouse_x.load(std::memory_order_relaxed), g_mouse_y.load(std::memory_order_relaxed)};
 	Frame frame, before, after;
-	ComPtr<ID3D12Resource> depth;
+	ComPtr<ID3D12Resource> depth, motion;
 	double per_count[2] = {};
 	EnterCriticalSection(&g_lock);
 	frame = g_frames[index & 63];
@@ -6477,6 +6875,8 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		after = g_frames[(index + 1) & 63];
 	if (frame.index == index && frame.depth >= 0)
 		depth = g_depth[frame.depth];
+	if (frame.index == index && frame.motion >= 0)
+		motion = g_motion[frame.motion];
 	for (int i = 0; i < 2; i++)
 		per_count[i] = g_axis[i].known && g_axis[i].trust >= TRUST_ON ? g_axis[i].per_count : 0.0;
 	const uint64_t camera_us = frame.index == index && frame.handed != 0 && g_handed_count >= frame.handed && g_handed_count - frame.handed < 16 ?
@@ -6524,9 +6924,25 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	views::Pose orbit = testing || frozen ? views::Pose{} : frame.profile;
 	if (!testing && !frozen && generated && (orbit.mode != views::First || before.profile.mode != views::First))
 		orbit = views::interpolate(before.profile,orbit,original_part);
+	double part = original_part;
 	if (spaced && timing.step != spaced_2x::unknown)
-		spaced_camera(timing, before, frame, after, original_part, drawn, orbit);
+	{
+		const int step = spaced_camera(timing, before, frame, after, original_part, drawn, orbit);
+		if (step != spaced_2x::unknown)
+			part = (step + 1) * 0.5;
+	}
 	const Axes from = frozen ? g_frozen.axes : drawn;
+	// (For the markers in the HUD, which go with the picture whether it is warped or not.)
+	const Frame &beside_it = part > 1 ? after : before;
+	if (!frozen && !testing && frame.has_pos && (part == 1 || beside_it.has_pos))
+	{
+		g_shown.known = true;
+		g_shown.axes = drawn;
+		g_shown.moment = index - 1.0 + part;
+		for (int i = 0; i < 3; i++)
+			g_shown.pos[i] = part == 1 ? frame.pos[i] : frame.pos[i] + (beside_it.pos[i] - frame.pos[i]) * std::fabs(1 - part);
+		memcpy(g_shown.view_to_clip, frame.view_to_clip, sizeof(g_shown.view_to_clip));
+	}
 	if (orbit.pause()) return;
 	// (How far back the mouse is looked up at most: see report_to_aim_by.)
 	uint64_t floor = frame.game_took, floor_us = 0;
@@ -6641,8 +7057,8 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		turn[0] = 0.003;
 		turn[1] = 0;
 	}
-	const Axes target = turned(frame.axes, turn[0], turn[1]);
-	const double angle = between(from.fwd, target.fwd);
+	const Axes wanted = turned(frame.axes, turn[0], turn[1]);
+	const double angle = between(from.fwd, wanted.fwd);
 	if (!frozen && !(angle < 0.6))
 	{
 		g_stats.cut++;
@@ -6714,9 +7130,7 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	ID3D12GraphicsCommandList *list = g_list.Get();
 
 	float rendered[16], aimed[16];
-	views::displacement(orbit,from,target,moved);
 	world_to_view(from, rendered);
-	world_to_view_at(target, moved, aimed);
 	// (The projections: the one the picture was drawn with, and for the aimed camera the same seeing `zoom` degrees wider.)
 	const float *const clip_drawn = frozen ? g_frozen.view_to_clip : frame.view_to_clip;
 	float clip_aimed[16];
@@ -6728,6 +7142,9 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		for (const int i : {0, 5, 8, 9})
 			clip_aimed[i] *= by;
 	}
+	// Clean fast turns: not in a look at the warp itself, nor under the extra frames (which are there to turn further).
+	const float clean = testing || looking || frozen || g_black.load(std::memory_order_relaxed) || g_extra_fps.load(std::memory_order_relaxed) > 0 ? 0.0f :
+		g_clean.load(std::memory_order_relaxed);
 	WarpInputs in;
 	in.colour = g_colour.Get();
 	in.depth = depth.Get();
@@ -6743,18 +7160,24 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	in.targetViewToClip = clip_aimed;
 	// The cameras as they are now, in the buffer the card reads them from when it runs the warp.
 	float both[32];
-	Latewarp::buildMatrixBuffer(both, aimed, clip_aimed, rendered, clip_drawn);
 	EnterCriticalSection(&g_late_lock);
+	own.rendered = from;
+	own.clean = clean * 3.14159265358979 / 180.0;
+	own.lead[0] = lead[0];
+	own.lead[1] = lead[1];
+	memcpy(own.view_to_clip, clip_drawn, sizeof(own.view_to_clip));
+	const Axes target = clean_aim(own, wanted);
+	views::displacement(orbit, from, target, moved);
+	world_to_view_at(target, moved, aimed);
+	Latewarp::buildMatrixBuffer(both, aimed, clip_aimed, rendered, clip_drawn);
 	memcpy(own.map, both, sizeof(both));
 	own.profile = orbit;
 	own.axes = frame.axes;
-	own.rendered = from;
 	memcpy(own.clip_aimed, clip_aimed, sizeof(own.clip_aimed));
 	own.any_distance = frozen;
 	own.earlier_us = earlier_us;
 	if (fg >= 2)
 		(generated ? g_fg.warped : g_fg.warped_real)++;
-	memcpy(own.view_to_clip, clip_drawn, sizeof(own.view_to_clip));
 	own.per_count[0] = per_count[0];
 	own.per_count[1] = per_count[1];
 	own.base[0] = base[0];
@@ -6770,8 +7193,6 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	own.stick_floor_us = stick_floor_us;
 	own.again = !testing && (have_base || walking || stick_read);
 	own.moving = counts[0] != 0 || counts[1] != 0 || testing || walking || ahead || stick;
-	own.lead[0] = lead[0];
-	own.lead[1] = lead[1];
 	own.turn[0] = turn[0];
 	own.turn[1] = turn[1];
 	own.place = walking;
@@ -6896,10 +7317,11 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	barriers[0] = transition(g_colour.Get(), D3D12_RESOURCE_STATE_COPY_DEST, REST);
 	barriers[1] = transition(g_output.Get(), REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 	list->ResourceBarrier(2, barriers);
-	// What the camera holds (the gun, the arms) is left where it is: NVIDIA's mask, filled from the depth.
-	const float gun = g_gun_metres.load(std::memory_order_relaxed);
-	if (frame.profile.mode == views::First && !frozen && gun > 0 && frame.view_to_clip[11] == 1 && frame.view_to_clip[14] != 0 &&
-		work_out_mask(list, own, depth.Get(), frame.view_to_clip[10] + frame.view_to_clip[14] / gun, frame.depth_inverted))
+	// What the camera holds (the gun, the arms) is left where it is: NVIDIA's mask, filled from the depth and the motion vectors.
+	// (The motion vectors only in Cyberpunk 2077, known by its planes' cameras: elsewhere this has not been tried.)
+	const float gun = g_gun_metres.load(std::memory_order_relaxed), reach = g_planes_hooked ? g_gun_reach.load(std::memory_order_relaxed) : 0.0f;
+	if (frame.profile.mode == views::First && !frozen && gun > 0 && frame.view_to_clip[11] == 1 && frame.view_to_clip[14] != 0 && pass_objects() &&
+		work_out_mask(list, own.views.Get(), 32, frame, depth.Get(), motion.Get(), gun, reach, static_cast<float>(1 - part), g_gun_wider.load(std::memory_order_relaxed)))
 	{
 		in.noWarpMask = g_mask.Get();
 		in.maskWidth = in.depthWidth;
@@ -7040,6 +7462,8 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		std::lock_guard<std::mutex> hold(g_ngx_lock);
 		ran = g_warp.evaluate(list, in);
 	}
+	if (ran && g_shown.known)
+		list->CopyBufferRegion(g_marks_cameras.Get(), 0, own.buffer.Get(), 0, sizeof(both));
 	const bool evaluated = ran || covered;
 	const bool rebuilt = ran && black;
 	barriers[0] = transition(g_output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, ran && !rebuilt ? D3D12_RESOURCE_STATE_COPY_SOURCE : REST);
@@ -7075,7 +7499,7 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		}
 		// A look at this warp, if one is wanted (in the self-test: of its 300th).
 		static bool looked = false;
-		if ((g_dump_made ? swap || unhud : hud) && !frozen && !rebuilt && angle > 0.002 && (g_dump == 1 || (testing && g_selftest <= 300 && g_dump == 0 && !looked)))
+		if ((g_dump_made ? swap || unhud || (bare && generated) : hud || (bare && !generated)) && !frozen && !rebuilt && angle > (testing ? 0.002 : 0.01) && (g_dump == 1 || (testing && g_selftest <= 300 && g_dump == 0 && !looked)))
 		{
 			ID3D12Resource *const pictures[6] = {g_colour.Get(), in.colour, in.uiColorAlpha, g_output.Get(), depth.Get(), hud_layer.Get()};
 			g_dump_projection[0] = frame.view_to_clip[10];
@@ -7126,6 +7550,7 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	native_queue->Signal(g_fence.Get(), g_sent);
 	g_warps++;
 	own.sent = g_sent;
+	g_shown.warped = ran;
 	if (dumped)
 	{
 		g_dump = 2;
@@ -7209,12 +7634,17 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 static ComPtr<ID3D12GraphicsCommandList> g_bare_list;
 static ComPtr<ID3D12CommandAllocator> g_bare_allocator[8];
 static ComPtr<ID3D12DescriptorHeap> g_bare_views[8];
+// The markers in the HUD being laid, and before them two cameras that are the same (for a picture that was not warped).
+static ComPtr<ID3D12Resource> g_bare_marks[8];
+static uint8_t *g_bare_marks_map[8] = {};
+static constexpr size_t MARKS_AT = 256, CURVE_AT = (MARKS_AT + sizeof(markers::Told) + 255) & ~size_t(255);
 static uint64_t g_bare_sent_of[8] = {}, g_bare_sent = 0, g_bare_lists = 0;
 static ComPtr<ID3D12Fence> g_bare_fence;
 static HANDLE g_bare_done = nullptr;
-static ComPtr<ID3D12Resource> g_bare_in, g_bare_out;
+static ComPtr<ID3D12Resource> g_bare_in, g_bare_out, g_bare_sight;
 static uint64_t g_bare_like[3] = {};
 static bool g_bare_failed = false;
+static std::atomic<uint64_t> g_sights_laid{0};
 
 // What it takes to lay the HUD on a picture of this size. (At the present.)
 static bool bare_objects(const D3D12_RESOURCE_DESC &desc, DXGI_FORMAT written)
@@ -7232,11 +7662,26 @@ static bool bare_objects(const D3D12_RESOURCE_DESC &desc, DXGI_FORMAT written)
 		{
 			D3D12_DESCRIPTOR_HEAP_DESC heap = {};
 			heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-			heap.NumDescriptors = 4;
+			heap.NumDescriptors = 8; // (Four for the HUD's step and four for the glow's.)
 			heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 			if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_bare_allocator[i]))) ||
 				FAILED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&g_bare_views[i]))))
 				return false;
+			D3D12_HEAP_PROPERTIES upload = {};
+			upload.Type = D3D12_HEAP_TYPE_UPLOAD;
+			D3D12_RESOURCE_DESC buffer = {};
+			buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			buffer.Width = (CURVE_AT + sizeof(sights::Curve) + 255) & ~255ull;
+			buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
+			buffer.SampleDesc.Count = 1;
+			buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			if (FAILED(device->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&g_bare_marks[i]))) ||
+				FAILED(g_bare_marks[i]->Map(0, nullptr, reinterpret_cast<void **>(&g_bare_marks_map[i]))))
+				return false;
+			float same[32] = {};
+			for (int k = 0; k < 4; k++)
+				same[5 * k] = same[16 + 5 * k] = 1;
+			memcpy(g_bare_marks_map[i], same, sizeof(same));
 		}
 		ComPtr<ID3D12GraphicsCommandList> list;
 		t_making_bare = true;
@@ -7254,7 +7699,7 @@ static bool bare_objects(const D3D12_RESOURCE_DESC &desc, DXGI_FORMAT written)
 	if (memcmp(like, g_bare_like, sizeof(like)) != 0 || g_bare_in == nullptr || g_bare_out == nullptr)
 	{
 		EnterCriticalSection(&g_lock);
-		for (ComPtr<ID3D12Resource> *old : {std::addressof(g_bare_in), std::addressof(g_bare_out)})
+		for (ComPtr<ID3D12Resource> *old : {std::addressof(g_bare_in), std::addressof(g_bare_out), std::addressof(g_bare_sight)})
 			if (*old != nullptr)
 				g_retired.emplace_back(g_presents.load() + 600, std::move(*old));
 		LeaveCriticalSection(&g_lock);
@@ -7279,10 +7724,13 @@ static void hud_last(reshade::api::command_queue *queue, reshade::api::swapchain
 	const DXGI_FORMAT written = hud_format(desc.Format);
 	const int fg = g_dlssg_asked.load() != 0 ? g_fg_test.load(std::memory_order_relaxed) : 0;
 	const bool asked = g_on.load() && !g_gave_up.load() && !g_bare_off.load(std::memory_order_relaxed) && written == DXGI_FORMAT_R8G8B8A8_UNORM &&
-		g_ui_native.load(std::memory_order_relaxed) && (fg >= 2 || g_bare_test.load(std::memory_order_relaxed));
+		g_ui_native.load(std::memory_order_relaxed) && (fg >= 2 || g_bare_test.load(std::memory_order_relaxed) ||
+		// (To move the markers in the HUD. Not under the extra frames: their layer lays no HUD on.)
+		(markers::ready.load() && markers::wanted.load() && g_extra_fps.load(std::memory_order_relaxed) == 0));
 	const uint32_t index = g_presenting.load(std::memory_order_relaxed);
-	ComPtr<ID3D12Resource> layer, scene;
-	const bool bare = bare_picture(index, &layer, &scene);
+	ComPtr<ID3D12Resource> layer, scene, sight;
+	uint32_t of = 0;
+	const bool bare = bare_picture(index, &layer, &scene, &of, &sight);
 	if (!asked && !bare)
 	{
 		g_bare_wanted.store(false, std::memory_order_relaxed);
@@ -7300,6 +7748,9 @@ static void hud_last(reshade::api::command_queue *queue, reshade::api::swapchain
 		say("Frame Warp HUD last: the game showed %llu frames without the HUD; it was laid on %llu pictures after the warp, and not on %llu that had none",
 			static_cast<unsigned long long>(g_bare_frames.exchange(0)), static_cast<unsigned long long>(g_bare_laid.exchange(0)),
 			static_cast<unsigned long long>(g_bare_missed.exchange(0)));
+		if (const uint64_t drawn = sights::g_drawn.exchange(0), left = sights::g_left.exchange(0); drawn + left != 0)
+			say("Frame Warp sights: what glows on the gun was drawn apart from the frame %llu times and left in it %llu times; laid on %llu pictures after the warp",
+				static_cast<unsigned long long>(drawn), static_cast<unsigned long long>(left), static_cast<unsigned long long>(g_sights_laid.exchange(0)));
 	}
 	if (!bare)
 		return;
@@ -7330,8 +7781,46 @@ static void hud_last(reshade::api::command_queue *queue, reshade::api::swapchain
 	barriers[0] = transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
 	barriers[1] = transition(g_bare_in.Get(), D3D12_RESOURCE_STATE_COPY_DEST, REST);
 	list->ResourceBarrier(2, barriers);
-	three_into_one(list, g_bare_views[slot].Get(), 0, g_last_signature.Get(), g_last_pipeline.Get(), g_bare_in.Get(), layer.Get(), scene.Get(), g_bare_out.Get(),
-		static_cast<uint32_t>(desc.Width), desc.Height);
+	// The markers of the frame whose HUD this is.
+	std::shared_ptr<const markers::Marks> marks, before;
+	if (g_shown.known && markers::wanted.load())
+	{
+		EnterCriticalSection(&g_lock);
+		const Frame &its = g_frames[of & 63], &last = g_frames[(of - 1) & 63];
+		if (its.index == of)
+			marks = its.marks;
+		if (last.index == of - 1)
+			before = last.marks;
+		LeaveCriticalSection(&g_lock);
+	}
+	const bool move = marks != nullptr;
+	row("laid,%u,%u,%.2f,%d,%zu", index, of, g_shown.moment, g_shown.warped ? 1 : 0, move ? marks->size() : 0);
+	if (move)
+	{
+		static markers::Told told;
+		markers::tell(*marks, before.get(), std::clamp(g_shown.moment - of + 1.0, 0.0, 1.0), g_shown.axes, g_shown.pos, g_shown.view_to_clip,
+			static_cast<float>(desc.Width), static_cast<float>(desc.Height), told);
+		memcpy(g_bare_marks_map[slot] + MARKS_AT, &told, sizeof(told));
+	}
+	const D3D12_GPU_VIRTUAL_ADDRESS at = g_bare_marks[slot]->GetGPUVirtualAddress();
+	ID3D12Resource *picture = g_bare_in.Get();
+	if (fits(sight.Get()))
+	{
+		if (g_bare_sight == nullptr)
+			g_bare_sight = texture(written, desc.Width, desc.Height, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+		if (g_bare_sight != nullptr)
+		{
+			const sights::Curve curve = sights::curve();
+			memcpy(g_bare_marks_map[slot] + CURVE_AT, &curve, sizeof(curve));
+			three_into_one(list, g_bare_views[slot].Get(), 4, g_marks_signature.Get(), g_sight_pipeline.Get(), picture, sight.Get(), sight.Get(), g_bare_sight.Get(),
+				static_cast<uint32_t>(desc.Width), desc.Height, at, at + CURVE_AT);
+			picture = g_bare_sight.Get();
+			g_sights_laid.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	three_into_one(list, g_bare_views[slot].Get(), 0, move ? g_marks_signature.Get() : g_last_signature.Get(), move ? g_marks_pipeline.Get() : g_last_pipeline.Get(),
+		picture, layer.Get(), scene.Get(), g_bare_out.Get(), static_cast<uint32_t>(desc.Width), desc.Height,
+		g_shown.warped ? g_marks_cameras->GetGPUVirtualAddress() : at, move ? at + MARKS_AT : 0);
 	D3D12_RESOURCE_BARRIER out = transition(g_bare_out.Get(), REST, D3D12_RESOURCE_STATE_COPY_SOURCE);
 	list->ResourceBarrier(1, &out);
 	list->CopyResource(back, g_bare_out.Get());
@@ -8444,6 +8933,16 @@ static void draw_settings(reshade::api::effect_runtime *)
 			ImGui::Text("Camera: %s%s",views::names[views::active.load()],views::usable.load() ? "" : " (prediction paused)");
 		else ImGui::TextUnformatted("Camera detection unavailable on this build.");
 	}
+	float clean = g_clean.load();
+	if (ImGui::SliderFloat("Clean fast turns", &clean, 0.0f, CLEAN_MOST, clean < 0.05f ? "off" : "%.1f deg"))
+		g_clean.store(clean < 0.05f ? 0.0f : std::clamp(clean, 0.0f, CLEAN_MOST));
+	if (ImGui::IsItemDeactivatedAfterEdit())
+	{
+		reshade::set_config_value(nullptr, "FrameWarp", "CleanTurns", g_clean.load());
+		say("Frame Warp: clean fast turns %.1f degrees (menu)", g_clean.load());
+	}
+	tip("How far a fast turn may move the picture. Lower = less ghosting around the gun and at the edges,\n"
+		"but the view trails the mouse a little until you slow down. 0 = off.");
 	float smear = g_smear.load();
 	if (ImGui::SliderFloat("Edge blur", &smear, 0.0f, 2.0f, smear < 0.05f ? "off" : "%.1f"))
 	{
@@ -8492,6 +8991,28 @@ static void draw_settings(reshade::api::effect_runtime *)
 				say("Frame Warp: the gun drawn with the game's own camera switched %s (menu)", gun ? "on" : "off");
 			}
 			tip("Draws the gun and arms where the game put them while the world is drawn ahead. Off: the gun shakes as you turn.");
+		}
+		if (g_planes_hooked)
+		{
+			bool still = sights::wanted.load();
+			if (ImGui::Checkbox("Sights held still", &still))
+			{
+				sights::wanted.store(still);
+				reshade::set_config_value(nullptr, "FrameWarp", "HeldSights", still);
+				say("Frame Warp: laying on last what glows on the gun switched %s (menu)", still ? "on" : "off");
+			}
+			tip("Keeps holographic sights on the gun as you turn. Off: the dot and ring drag behind. SDR only, and not while Extra frames are on.");
+		}
+		if (markers::ready.load())
+		{
+			bool with_scene = markers::wanted.load();
+			if (ImGui::Checkbox("Markers move with the scene", &with_scene))
+			{
+				markers::wanted.store(with_scene);
+				reshade::set_config_value(nullptr, "FrameWarp", "SceneMarkers", with_scene);
+				say("Frame Warp: moving the HUD's markers with the scene switched %s (menu)", with_scene ? "on" : "off");
+			}
+			tip("Keeps quest, vehicle and loot markers on their place in the world as you turn. Off: they slide over it. SDR only, and not while Extra frames are on.");
 		}
 	}
 	ImGui::TextUnformatted("No extra frames while any of the first three is on.");
@@ -8600,6 +9121,12 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	bool pad = true;
 	if (reshade::get_config_value(nullptr, "FrameWarp", "Controller", pad))
 		g_stick_on.store(pad);
+	bool with_scene = true;
+	if (reshade::get_config_value(nullptr, "FrameWarp", "SceneMarkers", with_scene))
+		markers::wanted.store(with_scene);
+	bool still = true;
+	if (reshade::get_config_value(nullptr, "FrameWarp", "HeldSights", still))
+		sights::wanted.store(still);
 	int extra = 0;
 	int counters = 0;
 	if (reshade::get_config_value(nullptr, "FrameWarp", "HideCounters", counters))
@@ -8617,6 +9144,9 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	float smear = 0;
 	if (reshade::get_config_value(nullptr, "FrameWarp", "EdgeBlur", smear))
 		g_smear.store(smear < 0.05f ? 0.0f : std::clamp(smear, 0.0f, 2.0f));
+	float clean = 0;
+	if (reshade::get_config_value(nullptr, "FrameWarp", "CleanTurns", clean))
+		g_clean.store(clean < 0.05f ? 0.0f : std::clamp(clean, 0.0f, CLEAN_MOST));
 	int mult = 0;
 	if (reshade::get_config_value(nullptr, "FrameWarp", "FrameGenMult", mult))
 		g_fg_mult.store(mult >= 2 && mult <= FG_MULT_MOST ? mult : 0);
@@ -8687,8 +9217,11 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	load_viewmodel_distance(true);
 	load_ahead();
 	views::install();
+	markers::install();
 	hook_look_turn();
 	hook_plane_cameras();
+	if (g_planes_hooked)
+		sights::install();
 	start_mouse();
 	return true;
 }

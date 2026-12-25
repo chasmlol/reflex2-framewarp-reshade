@@ -1,3 +1,4 @@
+#include <array>
 #include <cassert>
 #include <cstdio>
 #include <filesystem>
@@ -19,6 +20,10 @@ static bool test_get_timing(int &value)
 #include "hud.h"
 #include "base_cap_tests.h"
 #include "spaced_2x_tests.h"
+#include "marker_tests.h"
+#include "gun_tests.h"
+#include "sight_tests.h"
+#include "clean_tests.h"
 using namespace views;
 static uintptr_t passthrough(uint8_t *,uint8_t *out){return uintptr_t(out);}
 static void *copy_camera(void *frame,void *cam)
@@ -58,7 +63,7 @@ int main(int argc, char **argv)
 	assert(!std::filesystem::exists(distance_file) && g_gun_metres.load() == .75f);
 	load_viewmodel_distance(true);
 	load_viewmodel_distance();
-	assert(g_gun_metres.load() == .75f && !std::filesystem::exists(distance_file));
+	assert(g_gun_metres.load() == .75f && g_gun_wider.load() == 2 && !std::filesystem::exists(distance_file));
 	const auto set_distance = [&](const char *value, float expected) {
 		FILE *file = _wfopen(distance_file.c_str(), L"wb");
 		assert(file);
@@ -234,5 +239,11 @@ int main(int argc, char **argv)
 		assert(fabs(out-pivot[i])<.00001);
 	}
 	puts("PASS late matrix update preserves off-centre anchor");
+	marker_tests::test_read();
 	test_hud();
+	marker_tests::test_step();
+	gun_tests::test_mask();
+	sight_tests::test_sight();
+	clean_tests::test_limit();
+	clean_tests::test_aim();
 }

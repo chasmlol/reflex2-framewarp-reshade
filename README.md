@@ -44,6 +44,7 @@ Fresh installs use the defaults below. Updates keep saved choices in `ReShade.in
 | Base FPS cap | Off | Limit real frames before generation. [Choosing a cap](#base-fps-cap) |
 | Draw ahead | 0.70 | **Page Up / Page Down** adjust prediction by 0.10 for all cameras. Lower it if the view overshoots when you stop. |
 | Input delay | 0 ms | Increase to reduce edge smearing at the cost of a slower mouse turn. |
+| Clean fast turns | Off | Limit how far a fast turn may shift the picture, for less ghosting around the gun. Try 1.0. [How it works](docs/advanced.md#camera-prediction) |
 | Edge blur | Off | Soften the exposed strip at the edge of the screen. |
 | Controller | On | Follow the game's right-stick turn rate when the look code is available. |
 | Movement | Off | Include first-person position changes on real frames. |
@@ -75,8 +76,10 @@ The big counter shows Frame Warp ON or OFF and the requested input delay. The re
 | Frame Warp is missing from ReShade | Check for the full add-on build and `FrameWarp.addon64` beside `Cyberpunk2077.exe`. |
 | F10 makes no visible difference | Check both **in-game** graphics switches, close the ReShade menu and test while turning in gameplay. |
 | Bright outlines or trails around objects | Compare with **Frame generation** off in ReShade, then try **Spaced** with it on. Keep the in-game switch on. |
-| Smearing at the screen edges | Fast turns expose areas outside the rendered picture. Try a higher base FPS or adjust Draw ahead, Input delay or Edge blur. |
-| Hands or held items jitter | Check **Advanced → Gun held still** and any `framewarp-gun.txt` override. The default first-person exclusion is 0.75 m. |
+| Smearing at the screen edges | Fast turns expose areas outside the rendered picture. Try **Clean fast turns** at 1.0. A higher base FPS, Draw ahead, Input delay and Edge blur also help. |
+| Hands or held items jitter | Check **Advanced → Gun held still** and any `framewarp-gun.txt` override. |
+| A holographic sight drags behind the gun | Check **Advanced → Sights held still**. It needs game version 2.51 and SDR, with **Extra frames** off. |
+| Quest or vehicle markers slide as you turn | Check **Advanced → Markers move with the scene**. It needs game version 2.51 and SDR, with **Extra frames** off. |
 | HUD or minimap moves with the scene | Check for `dxcompiler.dll` and `dxil.dll` and look for HUD messages in `ReShade.log`. [HDR and RenoDX](#hdr-and-renodx) |
 | Extra frames stay off | Disable ReShade's Frame generation option and close the menu. RTSS and OBS Game Capture can also block Extra frames. |
 
